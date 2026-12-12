@@ -5,6 +5,7 @@ Main FastAPI application for the search taxonomy ML backend.
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List
 
@@ -66,7 +67,16 @@ user_store = UserEventStore(db=database_store)
 global_store = GlobalLearningStore(db=database_store)
 auth_scheme = HTTPBearer(auto_error=False)
 
-app = FastAPI(title="Search Taxonomy ML Backend", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """
+    Write any online-learning updates that are still only in memory on shutdown.
+    """
+    yield
+    model_service.flush()
+
+
+app = FastAPI(title="Search Taxonomy ML Backend", version="1.0.0", lifespan=lifespan)
 
 ALLOWED_ORIGINS = [
     origin.strip()
@@ -335,7 +345,11 @@ def search(
     :param payload: The search request payload containing the query.
     :return: A dictionary containing the search results and related information.
     """
-    model_probabilities = model_service.predict_proba(payload.query)
+    # Embed the query once; prediction, the user-embedding update and the
+    # online update all need the same vector.
+    query_embedding = model_service.encode_query(payload.query)
+    model_probabilities = model_service.predict_proba(
+        payload.query, embedding=query_embedding)
     lexical_probabilities = lexical_category_probabilities(payload.query)
     intent_probabilities = classify_intent_probabilities(payload.query)
     intent_top = max(intent_probabilities.items(), key=lambda item: item[1])[0]
@@ -349,6 +363,7 @@ def search(
         payload.query,
         decay=0.95,
         learning_rate=0.05,
+        query_embedding=query_embedding,
     )
     user_store.set_user_embedding(
         user_id=user_id, vector=updated_user_embedding)
@@ -441,6 +456,7 @@ def search(
             payload.query,
             predicted_category,
             sample_weight=online_sample_weight,
+            embedding=query_embedding,
         )
 
     top_segments = user_store.get_top_segments(user_id=user_id, limit=6)
@@ -525,8 +541,9 @@ def retrain(user_id: str = Depends(get_verified_user_id)) -> Dict[str, object]:
     :return: A dictionary containing the status and the number of categories.
     """
     model_service.train_initial_model()
-    for query, category, confidence in global_store.get_feedback_examples():
-        model_service.online_update(query, category, sample_weight=confidence)
+    # One batched embedding pass and one artifact write, instead of an embed
+    # and a full model write per stored feedback row.
+    model_service.replay_feedback(global_store.get_feedback_examples())
 
     return {
         "status": "retrained",

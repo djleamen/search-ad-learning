@@ -81,3 +81,79 @@ def test_concurrent_updates_and_predictions_stay_consistent(tmp_path):
     assert not errors
     assert "classifier" in joblib.load(tmp_path / "taxonomy_model.joblib")
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def _count_saves(service):
+    calls = []
+    original = service.save
+
+    def counting_save():
+        calls.append(1)
+        original()
+
+    service.save = counting_save
+    return calls
+
+
+def test_online_updates_are_written_at_most_once_per_interval(tmp_path):
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    service.save_interval_seconds = 3600
+    saves = _count_saves(service)
+
+    for i in range(5):
+        service.online_update(f"query {i}", CATEGORY_LIST[i], sample_weight=0.5)
+    assert saves == []
+
+    service.flush()
+    assert len(saves) == 1
+    service.flush()  # nothing new to write
+    assert len(saves) == 1
+
+
+def test_zero_interval_writes_every_update(tmp_path):
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    service.save_interval_seconds = 0
+    saves = _count_saves(service)
+
+    service.online_update("query", CATEGORY_LIST[0])
+    service.online_update("query", CATEGORY_LIST[1])
+    assert len(saves) == 2
+
+
+def test_replay_feedback_embeds_in_one_batch_and_writes_once(tmp_path):
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    saves = _count_saves(service)
+    batches = []
+    original_encode = service._encode_texts
+    service._encode_texts = lambda texts: (batches.append(len(texts)), original_encode(texts))[1]
+
+    examples = [(f"feedback {i}", CATEGORY_LIST[i % 4], 1.0) for i in range(12)]
+    examples.append(("ignored", "/Not A Category", 1.0))
+
+    assert service.replay_feedback(examples) == 12
+    assert batches == [12]
+    assert len(saves) == 1
+
+
+def test_probabilities_are_paired_with_the_classifiers_labels(tmp_path):
+    """predict_proba columns follow classifier.classes_, whatever the order of
+    service.categories (e.g. a taxonomy edited out of alphabetical order)."""
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    service.categories = list(reversed(service.categories))
+
+    query = "cheap flights to toronto"
+    probabilities = service.predict_proba(query)
+    predicted = service.classifier.predict(service._encode_texts([query]))[0]
+
+    assert max(probabilities, key=probabilities.get) == predicted
+
+
+def test_shared_embedding_matches_encoding_inside_each_call(tmp_path):
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    query = "best hiking boots"
+    embedding = service.encode_query(query)
+
+    assert service.predict_proba(query, embedding=embedding) == service.predict_proba(query)
+    user = [0.1] * service.embedding_dimensions
+    assert service.update_user_embedding(user, query, query_embedding=embedding) == \
+        service.update_user_embedding(user, query)
