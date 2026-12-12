@@ -2,74 +2,8 @@
 
 **Visualization demo of how search engines determine ad topics and audience segments.**
 
-Search UI that evolves into a word cloud and audience-segment view, 
+Interactive search UI that evolves into a word cloud and audience-segment view,
 backed by a Python machine-learning taxonomy service.
-
-## Features
-
-- Word cloud layout
-- Full Python backend:
-  - FastAPI API layer
-  - Online-learning text classifier (hashing + SGD log-loss)
-  - Event persistence in PostgreSQL (SQLAlchemy)
-  - Taxonomy training corpus generation
-  - Feedback + retraining endpoints
-
-## Global model + per-user state
-
-- Hidden global knowledge base (shared across all users):
-  - `global_feedback_events`
-  - `global_conversion_affinity`
-  - `global_model_registry`
-- Private per-user state (keyed by `user_id`, clearable):
-  - `user_search_events`
-  - `user_feedback_events`
-  - `user_category_totals`
-  - `user_tag_totals`
-  - `user_embedding`
-  - `user_conversion_affinity`
-
-`POST /history/clear` only deletes `user_*` rows for the active user and does not touch global tables.
-
-## Architecture
-
-- Frontend: `index.html`, `styles.css`, `app.js`
-- Backend package: `backend/`
-  - `main.py` API endpoints
-  - `taxonomy_data.py` taxonomy + seed corpus + tag expansion
-  - `model_service.py` model training/inference/online updates
-  - `store.py` persistent event and aggregate store
-
-## Azure deployment target
-
-- Frontend: Azure Static Web Apps
-- Backend: Azure Container Apps
-- Database: Azure Database for PostgreSQL Flexible Server
-- Secrets: Azure Key Vault
-- Artifacts: Azure Blob Storage (recommended for model files)
-
-For production, use Entra ID / B2C issued JWTs and avoid `X-User-Id` fallback.
-
-### Backend container build (local)
-
-```bash
-docker build -t search-ad-learning-backend:latest backend
-docker run --rm -p 8001:8001 \
-  -e DATABASE_URL="postgresql+psycopg://<user>:<password>@<host>:5432/<db>" \
-  search-ad-learning-backend:latest
-```
-
-## Backend endpoints
-
-- `GET /health`
-- `GET /taxonomy`
-- `POST /search` with `{ "query": "..." }`
-- `POST /feedback` with `{ "query": "...", "category": "...", "confidence": 1.0 }`
-- `POST /retrain` (requires a verified Bearer JWT; `X-User-Id` is not accepted because it rewrites the shared global model)
-
-# Search Ad Learning
-
-Interactive search UI that evolves into a word cloud and audience-segment view, backed by a Python machine-learning taxonomy service.
 
 This project demonstrates:
 - Online learning with user feedback loops
@@ -93,7 +27,7 @@ High-level flow:
 6. State persists per-user while global signals accumulate
 
 The system supports both:
-- Backend ML mode (FastAPI + PostgreSQL)
+- Backend ML mode (FastAPI + SQLite locally, PostgreSQL when `DATABASE_URL` is set)
 - Local fallback learning (browser-only simulation)
 
 ---
@@ -101,6 +35,8 @@ The system supports both:
 # Architecture
 
 ## Frontend
+Located in `frontend/`:
+
 - `index.html`
 - `styles.css`
 - `app.js`
@@ -118,14 +54,18 @@ The frontend dynamically resolves backend URLs and gracefully degrades if the AP
 Located in `backend/`:
 
 - `main.py` – API routes
-- `model_service.py` – Online learning classifier (hashing + SGD log-loss)
-- `taxonomy_data.py` – Taxonomy definitions + seed corpus
+- `model_service.py` – Embedding-based classifier with online updates (see [Model Design](#model-design))
+- `taxonomy_data.py` – Taxonomy definitions, seed corpus and tag expansion
 - `store.py` – Persistence layer (SQLAlchemy)
+- `audit_db.py` – SQLite-only audit: compares one user's predictions with their feedback and a lexical baseline (`python -m backend.audit_db`, user from `AUDIT_USER_ID`)
 
-Core API endpoints:
+API endpoints:
 - `GET /health`
-- `POST /search`
-- `POST /feedback`
+- `GET /taxonomy`
+- `GET /history`
+- `GET /embedding`
+- `POST /search` with `{ "query": "..." }`
+- `POST /feedback` with `{ "query": "...", "category": "...", "confidence": 1.0 }`
 - `POST /retrain` (requires a verified Bearer JWT; `X-User-Id` is not accepted because it rewrites the shared global model)
 - `POST /history/clear`
 - `POST /conversion/click`
@@ -135,10 +75,10 @@ Core API endpoints:
 # Data Model & State Isolation
 
 ## Global Tables
-Shared learning across all users:
+Shared across all users:
 - `global_feedback_events`
 - `global_conversion_affinity`
-- `global_model_registry`
+- `global_model_registry` (created by `store.py`, not yet written to)
 
 ## Per-User Tables
 Isolated by `user_id`:
@@ -149,7 +89,7 @@ Isolated by `user_id`:
 - `user_embedding`
 - `user_conversion_affinity`
 
-`POST /history/clear` only deletes `user_*` rows.
+`POST /history/clear` only deletes `user_*` rows for the active user and does not touch global tables.
 
 This separation simulates multi-tenant ad-learning systems.
 
@@ -158,57 +98,81 @@ This separation simulates multi-tenant ad-learning systems.
 # Model Design
 
 The backend classifier uses:
-- Hashing-based feature extraction
-- SGD with log-loss (incremental updates)
-- Online updates from feedback signals
+- Sentence embeddings from `all-MiniLM-L6-v2` (sentence-transformers, 384 dimensions)
+- A scikit-learn `MLPClassifier` (hidden layers 192 → 64, ReLU, Adam) on top of those embeddings
+- Incremental `partial_fit` updates from feedback and conversion signals
 - Confidence weighting for corrections
+- Per-category prototype vectors (mean seed embedding) that turn a user's
+  running embedding into segment affinities
 
 Learning sources:
 - Initial taxonomy seed corpus
-- Query text features
+- Query embeddings
 - Explicit user feedback
 - Conversion click events
 
 This allows the model to evolve without full retraining cycles.
 
+The trained model is saved to `backend/artifacts/taxonomy_model.joblib`. If the
+file is missing, unreadable, or was built with a different embedding model, the
+service retrains from the seed corpus on startup. The first start downloads the embedding model
+from Hugging Face.
+
 ---
 
 # Cloud Deployment Target
 
-Azure reference architecture:
+Azure deployment with `azd` (`azure.yaml`, `infra/`):
 
 - Frontend: Azure Static Web Apps
 - Backend: Azure Container Apps
 - Database: Azure Database for PostgreSQL Flexible Server
-- Secrets: Azure Key Vault
-- Model artifacts: Azure Blob Storage
-- Auth: Entra ID / B2C JWT validation
+- Secrets: Container App secrets (`DATABASE_URL`, `AUTH_JWT_SECRET`)
+- Auth: HS256 Bearer JWTs signed with `AUTH_JWT_SECRET`
 
-Local development uses `X-User-Id` header fallback.
+The Bicep templates also provision a Key Vault and a Storage account with a
+`model-artifacts` blob container, but the backend does not use them yet: the
+model file lives on the container's local disk, so a new revision retrains from
+the seed corpus. Entra ID / B2C tokens (RS256, validated against JWKS) are not
+supported yet.
+
+Local development uses `X-User-Id` header fallback. In production, issue JWTs
+and avoid the `X-User-Id` fallback.
+
+## Backend container build (local)
+
+```bash
+docker build -t search-ad-learning-backend:latest backend
+docker run --rm -p 8001:8001 \
+  -e DATABASE_URL="postgresql+psycopg://<user>:<password>@<host>:5432/<db>" \
+  search-ad-learning-backend:latest
+```
 
 ---
 
 # CI/CD
 
-GitHub Actions pipeline:
-- Lint + test (planned expansion)
-- Docker build
-- Deploy to Azure Container Apps
-- Static frontend deployment
+GitHub Actions workflows:
+- `backend-ci.yml` – runs `pytest backend/tests` on pushes and pull requests to `main`
+- `azure-deploy.yml` – provisions and deploys with `azd` on pushes to `main`
+- `devskim.yml` – DevSkim security scan
 
 Future improvements:
+- Lint step
 - Enforce test coverage thresholds
 - Add model regression evaluation step
-- Add security scanning (bandit / dependency audit)
+- Add dependency audit (bandit / pip-audit)
 
 ---
 
 # Testing & Evaluation Roadmap
 
+Current tests (`backend/tests/`) cover the model service (with the embedding
+model stubbed) and the taxonomy data.
+
 Planned improvements:
 
 ## Software Testing
-- Unit tests for model service
 - API integration tests
 - Persistence layer tests
 - Failure case tests (invalid input, offline backend)
@@ -231,7 +195,7 @@ Planned improvements:
 - JWT verification support
 - Per-user isolation
 - No secrets in frontend
-- Cloud secret management (Key Vault)
+- Secrets passed as Container App secrets, not baked into the image
 - Clear separation between local fallback and production mode
 
 Future improvements:
