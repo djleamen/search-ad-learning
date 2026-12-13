@@ -6,6 +6,7 @@ embedder so this runs in CI in seconds.
 import hashlib
 import sys
 import threading
+import time
 import types
 
 import joblib
@@ -157,3 +158,104 @@ def test_shared_embedding_matches_encoding_inside_each_call(tmp_path):
     user = [0.1] * service.embedding_dimensions
     assert service.update_user_embedding(user, query, query_embedding=embedding) == \
         service.update_user_embedding(user, query)
+
+
+def test_pending_update_is_written_when_the_interval_runs_out(tmp_path):
+    """An update after a save must reach disk even if no later request comes."""
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    service.save_interval_seconds = 0.2
+    service._last_save = time.monotonic()  # a save just happened
+    saves = _count_saves(service)
+
+    service.online_update("lone query", CATEGORY_LIST[0], sample_weight=0.5)
+    assert saves == []  # inside the interval: not written yet
+
+    deadline = time.monotonic() + 3
+    while not saves and time.monotonic() < deadline:
+        time.sleep(0.02)
+    with service._lock:  # wait for the timer's write to finish
+        assert len(saves) == 1
+        assert not service._dirty
+
+
+def test_replay_does_not_block_predictions(tmp_path):
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    fitting, release = threading.Event(), threading.Event()
+    original_fit = service._partial_fit_one
+
+    def slow_fit(*args, **kwargs):
+        fitting.set()
+        release.wait(5)
+        return original_fit(*args, **kwargs)
+
+    service._partial_fit_one = slow_fit
+    model_before = service.classifier
+    examples = [(f"feedback {i}", CATEGORY_LIST[i % 4], 1.0) for i in range(3)]
+    replay = threading.Thread(target=service.replay_feedback, args=(examples,))
+    replay.start()
+    assert fitting.wait(5)
+
+    predicted = []
+    predictor = threading.Thread(target=lambda: predicted.append(service.predict_proba("query")))
+    predictor.start()
+    predictor.join(timeout=2)
+    blocked = predictor.is_alive()
+
+    release.set()
+    replay.join(5)
+    predictor.join(5)
+    assert not blocked, "predict_proba waited for the whole replay"
+    assert service.classifier is not model_before  # replayed copy swapped in
+
+
+def test_stale_timer_callback_leaves_the_replacement_timer_alone(tmp_path):
+    """cancel() cannot stop a callback already waiting for the lock; once a save
+    has replaced its timer, that callback must neither save nor untrack the new one."""
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    service.save_interval_seconds = 0.5
+    service._last_save = time.monotonic()
+    saves = _count_saves(service)
+
+    service.online_update("first", CATEGORY_LIST[0], sample_weight=0.5)
+    with service._lock:
+        time.sleep(0.8)  # the first timer fires and blocks on the lock
+        service.save()  # a request-path save cancels it (too late to stop it)
+        service.online_update("second", CATEGORY_LIST[1], sample_weight=0.5)
+        replacement = service._flush_timer
+        assert replacement is not None
+    time.sleep(0.1)  # the stale callback runs now
+    with service._lock:
+        assert len(saves) == 1, "stale callback saved inside the new interval"
+        assert service._flush_timer is replacement
+
+    deadline = time.monotonic() + 3
+    while len(saves) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    with service._lock:
+        assert len(saves) == 2  # the replacement timer still writes the update
+        assert not service._dirty
+
+
+def test_failed_background_write_is_retried(tmp_path):
+    """No later request may come along, so a failed timed write must try again."""
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    service.save_interval_seconds = 0.2
+    service._last_save = time.monotonic()
+    attempts = []
+    original = service.save
+
+    def flaky_save():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("disk briefly unavailable")
+        original()
+
+    service.save = flaky_save
+    service.online_update("lone query", CATEGORY_LIST[0], sample_weight=0.5)
+
+    deadline = time.monotonic() + 3
+    while len(attempts) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    with service._lock:
+        assert len(attempts) == 2
+        assert not service._dirty
