@@ -4,6 +4,7 @@ Taxonomy Model Service for managing the machine learning model.
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 import time
@@ -44,11 +45,15 @@ class TaxonomyModelService:
         # call. Rewriting the whole artifact (~1 MB) under the lock on each one
         # serialized those requests behind disk I/O, so updates mark the model
         # dirty and it is written at most once per interval, plus on flush()
-        # (retrain, shutdown). 0 restores a write on every update.
+        # (retrain, shutdown). A one-shot timer writes pending updates when
+        # the interval runs out even if no further request arrives, so a hard
+        # crash loses at most one interval of updates. 0 restores a write on
+        # every update.
         self.save_interval_seconds = max(
             0.0, float(os.getenv("MODEL_SAVE_INTERVAL_SECONDS", "30")))
         self._dirty = False
         self._last_save = 0.0
+        self._flush_timer: Optional[threading.Timer] = None
 
         self.categories: List[str] = list(CATEGORY_LIST)
         self.embedding_model_name = "all-MiniLM-L6-v2"
@@ -122,6 +127,9 @@ class TaxonomyModelService:
             os.replace(tmp_file, self.artifact_file)
             self._dirty = False
             self._last_save = time.monotonic()
+            if self._flush_timer is not None:
+                self._flush_timer.cancel()
+                self._flush_timer = None
 
     def flush(self) -> None:
         """
@@ -137,8 +145,23 @@ class TaxonomyModelService:
         Must be called with ``self._lock`` held.
         """
         self._dirty = True
-        if time.monotonic() - self._last_save >= self.save_interval_seconds:
+        elapsed = time.monotonic() - self._last_save
+        if elapsed >= self.save_interval_seconds:
             self.save()
+        elif self._flush_timer is None:
+            timer = threading.Timer(self.save_interval_seconds - elapsed, self._timed_flush)
+            timer.daemon = True
+            self._flush_timer = timer
+            timer.start()
+
+    def _timed_flush(self) -> None:
+        """
+        Timer callback: write updates that arrived after the last save.
+        """
+        with self._lock:
+            self._flush_timer = None
+            if self._dirty:
+                self.save()
 
     def encode_query(self, query: str) -> np.ndarray:
         """
@@ -261,17 +284,25 @@ class TaxonomyModelService:
         total = sum(value for _, value in paired) or 1.0
         return {category: float(value / total) for category, value in paired}
 
-    def _partial_fit_one(self, x_base: np.ndarray, category: str, sample_weight: float) -> None:
+    def _partial_fit_one(
+        self,
+        x_base: np.ndarray,
+        category: str,
+        sample_weight: float,
+        classifier: Optional[MLPClassifier] = None,
+    ) -> None:
         """
-        Apply one weighted example. Must be called with ``self._lock`` held.
+        Apply one weighted example to ``classifier`` (default: the live model,
+        in which case ``self._lock`` must be held).
         """
+        target = self.classifier if classifier is None else classifier
         repeat_count = max(1, int(round(max(0.1, sample_weight) * 4)))
         x_matrix = np.repeat(x_base.reshape(1, -1), repeat_count, axis=0)
         y = np.array([category] * repeat_count)
-        if hasattr(self.classifier, "classes_"):
-            self.classifier.partial_fit(x_matrix, y)
+        if hasattr(target, "classes_"):
+            target.partial_fit(x_matrix, y)
         else:
-            self.classifier.partial_fit(
+            target.partial_fit(
                 x_matrix, y, classes=np.array(self.categories))
 
     def online_update(
@@ -315,9 +346,15 @@ class TaxonomyModelService:
             self.train_initial_model()
 
         x_matrix = self._encode_texts([query for query, _, _ in usable])
+        # As in train_initial_model: fit a copy and swap it in, so /search and
+        # /feedback keep using the current model instead of waiting on the
+        # lock (or seeing a half-replayed model) while every example is fitted.
         with self._lock:
-            for x_base, (_, category, weight) in zip(x_matrix, usable):
-                self._partial_fit_one(x_base, category, weight)
+            classifier = copy.deepcopy(self.classifier)
+        for x_base, (_, category, weight) in zip(x_matrix, usable):
+            self._partial_fit_one(x_base, category, weight, classifier=classifier)
+        with self._lock:
+            self.classifier = classifier
             self.save()
         return len(usable)
 
