@@ -206,3 +206,56 @@ def test_replay_does_not_block_predictions(tmp_path):
     predictor.join(5)
     assert not blocked, "predict_proba waited for the whole replay"
     assert service.classifier is not model_before  # replayed copy swapped in
+
+
+def test_stale_timer_callback_leaves_the_replacement_timer_alone(tmp_path):
+    """cancel() cannot stop a callback already waiting for the lock; once a save
+    has replaced its timer, that callback must neither save nor untrack the new one."""
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    service.save_interval_seconds = 0.5
+    service._last_save = time.monotonic()
+    saves = _count_saves(service)
+
+    service.online_update("first", CATEGORY_LIST[0], sample_weight=0.5)
+    with service._lock:
+        time.sleep(0.8)  # the first timer fires and blocks on the lock
+        service.save()  # a request-path save cancels it (too late to stop it)
+        service.online_update("second", CATEGORY_LIST[1], sample_weight=0.5)
+        replacement = service._flush_timer
+        assert replacement is not None
+    time.sleep(0.1)  # the stale callback runs now
+    with service._lock:
+        assert len(saves) == 1, "stale callback saved inside the new interval"
+        assert service._flush_timer is replacement
+
+    deadline = time.monotonic() + 3
+    while len(saves) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    with service._lock:
+        assert len(saves) == 2  # the replacement timer still writes the update
+        assert not service._dirty
+
+
+def test_failed_background_write_is_retried(tmp_path):
+    """No later request may come along, so a failed timed write must try again."""
+    service = TaxonomyModelService(artifact_dir=tmp_path)
+    service.save_interval_seconds = 0.2
+    service._last_save = time.monotonic()
+    attempts = []
+    original = service.save
+
+    def flaky_save():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("disk briefly unavailable")
+        original()
+
+    service.save = flaky_save
+    service.online_update("lone query", CATEGORY_LIST[0], sample_weight=0.5)
+
+    deadline = time.monotonic() + 3
+    while len(attempts) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    with service._lock:
+        assert len(attempts) == 2
+        assert not service._dirty

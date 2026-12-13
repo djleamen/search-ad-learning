@@ -5,6 +5,7 @@ Taxonomy Model Service for managing the machine learning model.
 from __future__ import annotations
 
 import copy
+import logging
 import os
 import threading
 import time
@@ -18,6 +19,8 @@ from sklearn.base import clone
 from sklearn.neural_network import MLPClassifier
 
 from .taxonomy_data import CATEGORY_LIST, TAXONOMY, build_seed_corpus
+
+logger = logging.getLogger(__name__)
 
 
 class TaxonomyModelService:
@@ -149,19 +152,40 @@ class TaxonomyModelService:
         if elapsed >= self.save_interval_seconds:
             self.save()
         elif self._flush_timer is None:
-            timer = threading.Timer(self.save_interval_seconds - elapsed, self._timed_flush)
-            timer.daemon = True
-            self._flush_timer = timer
-            timer.start()
+            self._arm_flush_timer(self.save_interval_seconds - elapsed)
+
+    def _arm_flush_timer(self, delay: float) -> None:
+        """
+        Start the one-shot write timer. Must be called with ``self._lock`` held.
+        """
+        timer = threading.Timer(delay, self._timed_flush)
+        timer.daemon = True
+        self._flush_timer = timer
+        timer.start()
 
     def _timed_flush(self) -> None:
         """
         Timer callback: write updates that arrived after the last save.
         """
         with self._lock:
+            # cancel() cannot stop a callback that is already waiting for the
+            # lock. If a save has since cleared or replaced this timer, it is
+            # stale: leave the state, and any replacement timer, alone.
+            if threading.current_thread() is not self._flush_timer:
+                return
             self._flush_timer = None
-            if self._dirty:
+            if not self._dirty:
+                return
+            try:
                 self.save()
+            except Exception:
+                # No later request may come along to write this update, so
+                # try again after another interval rather than drop it.
+                logger.exception(
+                    "Background model save failed; retrying in %.0fs",
+                    self.save_interval_seconds,
+                )
+                self._arm_flush_timer(self.save_interval_seconds)
 
     def encode_query(self, query: str) -> np.ndarray:
         """
