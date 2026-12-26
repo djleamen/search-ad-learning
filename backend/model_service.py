@@ -76,10 +76,11 @@ class TaxonomyModelService:
             n_iter_no_change=10,
             tol=1e-4,
         )
-        self.category_prototypes = self._build_category_prototypes()
         self.is_trained = False
 
         self._load_or_train()
+        # After loading, because an artifact can bring its own category list.
+        self.category_prototypes = self._build_category_prototypes()
 
     def _load_or_train(self) -> None:
         """
@@ -102,7 +103,6 @@ class TaxonomyModelService:
                     self.classifier = loaded_classifier
                     self.categories = [str(category)
                                        for category in loaded_categories]
-                    self.category_prototypes = self._build_category_prototypes()
                     self.is_trained = True
                     return
             except Exception:  # pylint: disable=broad-except

@@ -198,7 +198,7 @@ body {
 .feedback-panel {
   position: fixed;
   left: 50%;
-  bottom: 200px;
+  bottom: 216px;
   transform: translateX(-50%);
   width: min(760px, 90vw);
   display: grid;
@@ -342,7 +342,8 @@ body {
   position: fixed;
   right: 20px;
   top: 20px;
-  width: min(420px, 34vw);
+  /* The space beside the 760px centre column, so the search bar stays usable. */
+  width: clamp(200px, calc((100vw - 760px) / 2 - 40px), 420px);
   max-height: min(62vh, 520px);
   overflow: auto;
   background: var(--card);
@@ -403,4 +404,13 @@ body {
   font-size: 11px;
   color: #4f4f4f;
   margin-top: 4px;
+}
+
+/* Too narrow for a side column: put the history under the docked search bar. */
+@media (max-width: 1240px) {
+  .history-panel {
+    top: calc(16vh + 64px);
+    width: min(280px, 60vw);
+    max-height: 30vh;
+  }
 }

@@ -29,6 +29,11 @@ ARTIFACT_DIR = ROOT / "artifacts"
 DB_FILE = ROOT / "runtime" / "events.db"
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DB_FILE}")
 AUTH_JWT_SECRET = os.getenv("AUTH_JWT_SECRET")
+# Any client can put any id in X-User-Id, so with this set only a verified
+# JWT identifies a user. Off by default: the bundled frontend has no sign-in.
+REQUIRE_AUTH_TOKEN = os.getenv("REQUIRE_AUTH_TOKEN", "").strip().lower() in {
+    "1", "true", "yes",
+}
 
 COMMERCE_ORIENTED_CATEGORIES = {
     "/Shopping",
@@ -181,7 +186,8 @@ def get_current_user_id(
     Resolve a stable ``user_id`` from JWT claims or the ``X-User-Id`` header.
 
     JWT ``sub``, ``oid``, and ``user_id`` claims are checked in that order.
-    Falls back to the ``X-User-Id`` header when no token is present.
+    Falls back to the ``X-User-Id`` header when no token is present, unless
+    ``REQUIRE_AUTH_TOKEN`` is set.
 
     :param credentials: Bearer token credentials injected by FastAPI, or
         ``None`` if no ``Authorization`` header was supplied.
@@ -196,12 +202,16 @@ def get_current_user_id(
         if user_id:
             return user_id
 
-    if x_user_id and x_user_id.strip():
+    if not REQUIRE_AUTH_TOKEN and x_user_id and x_user_id.strip():
         return x_user_id.strip()
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Missing user identity. Provide Bearer token or X-User-Id header.",
+        detail=(
+            "Missing user identity. Provide a Bearer token."
+            if REQUIRE_AUTH_TOKEN
+            else "Missing user identity. Provide Bearer token or X-User-Id header."
+        ),
     )
 
 
