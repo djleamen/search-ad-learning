@@ -105,15 +105,31 @@ function isAllowedBackendUrl(url) {
     }
 }
 
+function isLocalPage() {
+    /**
+     * Whether this page is served from the developer's own machine.
+     * @returns {boolean}
+     */
+    return new Set(["localhost", "127.0.0.1", "[::1]"]).has(window.location.hostname);
+}
+
 function resolveBackendUrl() {
     /**
      * Resolve backend URL from runtime config with sensible local/dev fallback.
      * Priority:
-     * 1) ?backendUrl=... query string (validated)
-     * 2) localStorage override (backendUrl, validated)
+     * 1) ?backendUrl=... query string (validated, local pages only)
+     * 2) localStorage override (backendUrl, validated, local pages only)
      * 3) <meta name="backend-url" content="...">
      * 4) localhost default
+     *
+     * The overrides are ignored on a deployed page: otherwise one crafted link
+     * would send that visitor's searches and user id to any host, for good.
      */
+    if (!isLocalPage()) {
+        const configured = document.querySelector('meta[name="backend-url"]')?.getAttribute("content")?.trim();
+        return (configured || "").replace(/\/$/, "");
+    }
+
     const params = new URLSearchParams(window.location.search);
     const queryOverride = params.get("backendUrl")?.trim();
     if (queryOverride && isAllowedBackendUrl(queryOverride)) {
@@ -131,12 +147,7 @@ function resolveBackendUrl() {
         return metaConfigured.replace(/\/$/, "");
     }
 
-    const localHosts = new Set(["localhost", "127.0.0.1", "::1"]);
-    if (localHosts.has(window.location.hostname)) {
-        return "http://127.0.0.1:8001";
-    }
-
-    return "";
+    return "http://127.0.0.1:8001";
 }
 
 const backendUrl = resolveBackendUrl();
@@ -149,6 +160,8 @@ const tagWeights = {};
 const tagCategory = {};
 let searchCount = 0;
 let backendOnline = null;
+let backendRetryAt = 0;
+const BACKEND_RETRY_MS = 10000;
 let latestPrediction = null;
 let bubbleCleared = false;
 let selectedCloudTagKey = null;
@@ -266,9 +279,11 @@ clearBubbleBtnEl?.addEventListener("click", async () => {
     const confirmed = window.confirm("Are you sure you'd like to delete all search history?");
     if (!confirmed) return;
     
+    statusLineEl.classList.add("hidden");
     const erased = await eraseHistory();
     if (!erased) {
-        logStatus("Could not erase history. Make sure backend is running.");
+        statusLineEl.textContent = "Could not erase history: the backend did not respond.";
+        statusLineEl.classList.remove("hidden");
         return;
     }
 
@@ -280,6 +295,8 @@ clearBubbleBtnEl?.addEventListener("click", async () => {
 
     resetLearningState();
     localHistory.length = 0;
+    conversionNotifications.length = 0;
+    selectedCloudTagKey = null;
     latestPrediction = null;
     renderHistory();
     renderFeedbackPanel();
@@ -298,6 +315,7 @@ formEl.addEventListener("submit", async (event) => {
     if (!query) return;
 
     inputEl.value = "";
+    statusLineEl.classList.add("hidden");
     searchCount += 1;
     bubbleCleared = false;
 
@@ -394,6 +412,25 @@ function applyCursorPull() {
     });
 }
 
+function backendAvailable() {
+    /**
+     * Whether to try the backend. After a failure it is left alone for a short
+     * while, then tried again, so a restart doesn't need a page reload.
+     * @returns {boolean}
+     */
+    if (!backendUrl) return false;
+    return backendOnline !== false || Date.now() >= backendRetryAt;
+}
+
+function markBackend(online) {
+    /**
+     * Record whether the backend just answered.
+     * @param {boolean} online
+     */
+    backendOnline = online;
+    if (!online) backendRetryAt = Date.now() + BACKEND_RETRY_MS;
+}
+
 async function submitToBackend(query) {
     /**
      * Submit the search query to the backend for processing and learning. 
@@ -402,7 +439,7 @@ async function submitToBackend(query) {
      * @param {string} query - The search query to be submitted.
      * @returns {Promise<Object|null>} - Returns the backend response payload or null if the backend is offline or an error occurs.
      */
-    if (!backendUrl || backendOnline === false) return null;
+    if (!backendAvailable()) return null;
 
     try {
         const response = await fetch(`${backendUrl}/search`, {
@@ -411,16 +448,12 @@ async function submitToBackend(query) {
         body: JSON.stringify({ query })
         });
 
-        if (!response.ok) {
-        backendOnline = false;
-        return null;
-        }
-
-        const payload = await response.json();
-        backendOnline = true;
-        return payload;
+        // A 4xx means this query was refused, e.g. a single character: the
+        // backend itself is fine.
+        markBackend(response.status < 500);
+        return response.ok ? await response.json() : null;
     } catch {
-        backendOnline = false;
+        markBackend(false);
         return null;
     }
 }
@@ -476,9 +509,11 @@ function initializeFeedbackControls() {
 
     feedbackUpEl?.addEventListener("click", async () => {
         if (!latestPrediction) return;
-        const success = await submitFeedback(latestPrediction.predictedCategory, 1.2);
-        if (success) {
-        feedbackStatusEl.textContent = "Thanks — positive feedback saved.";
+        const result = await submitFeedback(latestPrediction.predictedCategory, 1.2);
+        if (result) {
+        feedbackStatusEl.textContent = result === "saved"
+            ? "Thanks — positive feedback saved."
+            : "Thanks — learned in this page only (no backend).";
         feedbackCorrectionEl.classList.add("hidden");
         }
     });
@@ -492,9 +527,11 @@ function initializeFeedbackControls() {
     feedbackSubmitEl?.addEventListener("click", async () => {
         if (!latestPrediction) return;
         const category = feedbackCategoryEl.value;
-        const success = await submitFeedback(category, 1.7);
-        if (success) {
-        feedbackStatusEl.textContent = `Correction saved: ${category}`;
+        const result = await submitFeedback(category, 1.7);
+        if (result) {
+        feedbackStatusEl.textContent = result === "saved"
+            ? `Correction saved: ${category}`
+            : `Learned in this page only (no backend): ${category}`;
         feedbackCorrectionEl.classList.add("hidden");
         }
     });
@@ -542,16 +579,18 @@ function renderFeedbackPanel() {
 
 async function submitFeedback(category, confidence) {
     /**
-     * Submit user feedback to the backend.
+     * Submit user feedback to the backend, or learn from it in this page when
+     * there is no backend to send it to.
      * @param {string} category - The category that the user has confirmed or corrected to.
      * @param {number} confidence - A value indicating the strength of the feedback (e.g., 1.2 for positive, 1.7 for correction).
-     * @returns {Promise<boolean>} - Returns true if the feedback was successfully submitted, false otherwise.
+     * @returns {Promise<string|null>} - "saved" by the backend, "local" for this page only, or null on failure.
      */
-    if (!latestPrediction) return false;
+    if (!latestPrediction) return null;
+    const { query } = latestPrediction;
 
-    if (backendOnline === false) {
-        feedbackStatusEl.textContent = "Backend is offline. Feedback can be saved when backend is running.";
-        return false;
+    if (!backendAvailable()) {
+        learnFromFeedbackLocal(query, category, confidence);
+        return "local";
     }
 
     try {
@@ -559,24 +598,40 @@ async function submitFeedback(category, confidence) {
         method: "POST",
         headers: buildAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
-            query: latestPrediction.query,
+            query,
             category,
             confidence
             })
         });
+        markBackend(response.status < 500);
         if (!response.ok) {
             feedbackStatusEl.textContent = "Could not save feedback.";
-            return false;
+            return null;
         }
-        applyFeedbackToLocalHistory(latestPrediction.query, category, confidence);
+        applyFeedbackToLocalHistory(query, category, confidence);
         await fetchHistory();
-        backendOnline = true;
-        return true;
+        return "saved";
     } catch {
-        backendOnline = false;
-        feedbackStatusEl.textContent = "Could not reach backend for feedback.";
-        return false;
+        markBackend(false);
+        learnFromFeedbackLocal(query, category, confidence);
+        return "local";
     }
+}
+
+function learnFromFeedbackLocal(query, category, confidence) {
+    /**
+     * Teach the in-page model that a query belongs to a category, with the
+     * same weight per token as a built-in training query.
+     * @param {string} query - The search query that the feedback is about.
+     * @param {string} category - The confirmed or corrected category.
+     * @param {number} confidence - Strength of the feedback.
+     */
+    for (const token of tokenize(query)) {
+        addTokenWeight(token, category, 1.2 * confidence);
+    }
+    priors[category] += 0.05 * confidence;
+    applyFeedbackToLocalHistory(query, category, confidence);
+    renderHistory();
 }
 
 function applyFeedbackToLocalHistory(query, category, confidence) {
@@ -648,21 +703,19 @@ async function eraseHistory() {
      * and reset the local history as well.
      * @return {Promise<boolean>} - Returns true if the history was successfully erased, false otherwise.
      */
+    // Without a backend everything lives in this page; the caller resets it.
+    if (!backendUrl) return true;
+
     try {
         const response = await fetch(`${backendUrl}/history/clear`, {
         method: "POST",
         headers: buildAuthHeaders(),
         });
 
-        if (!response.ok) {
-        backendOnline = false;
-        return false;
-        }
-
-        backendOnline = true;
-        return true;
+        markBackend(response.status < 500);
+        return response.ok;
     } catch {
-        backendOnline = false;
+        markBackend(false);
         return false;
     }
 }
@@ -674,7 +727,7 @@ async function trackConversionClick(tag, category) {
      * @param {string} category - The category associated with the tag.
      * @returns {Promise<boolean>} - True when backend accepts the click event.
      */
-    if (backendOnline === false) return false;
+    if (!backendAvailable()) return false;
 
     try {
         const response = await fetch(`${backendUrl}/conversion/click`, {
@@ -683,15 +736,10 @@ async function trackConversionClick(tag, category) {
             body: JSON.stringify({ tag, category, intensity: 1.0 })
         });
 
-        if (!response.ok) {
-            backendOnline = false;
-            return false;
-        }
-
-        backendOnline = true;
-        return true;
+        markBackend(response.status < 500);
+        return response.ok;
     } catch {
-        backendOnline = false;
+        markBackend(false);
         return false;
     }
 }
@@ -753,10 +801,17 @@ function resetCloudWeights() {
 
 function resetLearningState() {
     /**
-     * Reset the entire learning state, including category scores and cloud weights.
+     * Return the in-page model to its initial state, forgetting every search.
      */
     resetCategoryScores();
     resetCloudWeights();
+    for (const token of Object.keys(tokenWeights)) {
+        delete tokenWeights[token];
+    }
+    for (const category of categories) {
+        priors[category] = 1;
+    }
+    bootstrapTrainingData();
 }
 
 function renderHistory() {

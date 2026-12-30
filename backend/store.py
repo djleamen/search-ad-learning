@@ -144,6 +144,16 @@ class DatabaseStore:
                 PRIMARY KEY (user_id, category)
             )
             """,
+            # /history reads one user's newest searches and looks up the
+            # latest feedback for each query.
+            """
+            CREATE INDEX IF NOT EXISTS ix_user_search_events_user_created
+            ON user_search_events (user_id, created_at)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS ix_user_feedback_events_user_query
+            ON user_feedback_events (user_id, query, created_at)
+            """,
         ]
 
         with self.engine.begin() as connection:
@@ -171,6 +181,25 @@ class UserEventStore:
         :return: Current UTC time in ISO-8601 format.
         """
         return datetime.now(timezone.utc).isoformat()
+
+    def _decay_factor(self, updated_at: str, now: str) -> float:
+        """
+        Return the weight left on a segment score last written at ``updated_at``.
+
+        :param updated_at: ISO-8601 timestamp the stored score refers to.
+        :param now: ISO-8601 timestamp to decay to.
+        :return: ``exp(-SEGMENT_DECAY_LAMBDA * age_in_days)``, or ``1.0`` when
+            the stored timestamp is unusable.
+        """
+        try:
+            then = datetime.fromisoformat(updated_at)
+            if then.tzinfo is None:
+                then = then.replace(tzinfo=timezone.utc)
+            age = datetime.fromisoformat(now) - then
+        except (TypeError, ValueError):
+            return 1.0
+        age_days = max(0.0, age.total_seconds() / 86400.0)
+        return math.exp(-self.db.segment_decay_lambda * age_days)
 
     def record_search(
         self,
@@ -218,26 +247,39 @@ class UserEventStore:
                     },
                 )
 
-                for category, score in probabilities.items():
+                # Every search touches every category, so the old scores have
+                # to be decayed here: once updated_at moves, their age is lost.
+                stored = connection.execute(
+                    text(
+                        "SELECT category, updated_at FROM user_category_totals WHERE user_id = :user_id"),
+                    {"user_id": user_id},
+                ).mappings().all()
+                decay = {row["category"]: self._decay_factor(row["updated_at"], timestamp)
+                         for row in stored}
+                if probabilities:
                     connection.execute(
                         text(
                             """
                             INSERT INTO user_category_totals (user_id, category, score, updated_at)
                             VALUES (:user_id, :category, :score, :updated_at)
                             ON CONFLICT(user_id, category) DO UPDATE SET
-                                score = user_category_totals.score + excluded.score,
+                                score = user_category_totals.score * :decay + excluded.score,
                                 updated_at = excluded.updated_at
                             """
                         ),
-                        {
-                            "user_id": user_id,
-                            "category": category,
-                            "score": float(score),
-                            "updated_at": timestamp,
-                        },
+                        [
+                            {
+                                "user_id": user_id,
+                                "category": category,
+                                "score": float(score),
+                                "decay": decay.get(category, 1.0),
+                                "updated_at": timestamp,
+                            }
+                            for category, score in probabilities.items()
+                        ],
                     )
 
-                for tag, category, weight in tag_updates:
+                if tag_updates:
                     connection.execute(
                         text(
                             """
@@ -247,12 +289,15 @@ class UserEventStore:
                                 score = user_tag_totals.score + excluded.score
                             """
                         ),
-                        {
-                            "user_id": user_id,
-                            "tag": tag,
-                            "category": category,
-                            "score": float(weight),
-                        },
+                        [
+                            {
+                                "user_id": user_id,
+                                "tag": tag,
+                                "category": category,
+                                "score": float(weight),
+                            }
+                            for tag, category, weight in tag_updates
+                        ],
                     )
 
     def record_feedback(self, user_id: str, query: str, true_category: str, confidence: float) -> None:
@@ -451,35 +496,21 @@ class UserEventStore:
                     SELECT category, score, updated_at
                     FROM user_category_totals
                     WHERE user_id = :user_id
-                    ORDER BY score DESC
-                    LIMIT :limit
                     """
                 ),
-                {"user_id": user_id, "limit": limit},
+                {"user_id": user_id},
             ).mappings().all()
 
-        now = datetime.now(timezone.utc)
-        decay_lambda = self.db.segment_decay_lambda
-        decayed_rows = []
-        for row in rows:
-            updated_raw = row["updated_at"]
-            try:
-                updated_at = datetime.fromisoformat(updated_raw)
-                if updated_at.tzinfo is None:
-                    updated_at = updated_at.replace(tzinfo=timezone.utc)
-                age_days = max(
-                    0.0, (now - updated_at).total_seconds() / 86400.0)
-            except (TypeError, ValueError):
-                age_days = 0.0
-
-            adjusted_score = float(row["score"]) * \
-                math.exp(-decay_lambda * age_days)
-            decayed_rows.append(
-                {
-                    "category": row["category"],
-                    "adjusted_score": adjusted_score,
-                }
-            )
+        now = self._now()
+        decayed_rows = [
+            {
+                "category": row["category"],
+                "adjusted_score": float(row["score"]) * self._decay_factor(row["updated_at"], now),
+            }
+            for row in rows
+        ]
+        decayed_rows.sort(key=lambda item: item["adjusted_score"], reverse=True)
+        decayed_rows = decayed_rows[:limit]
 
         total = sum(item["adjusted_score"] for item in decayed_rows) or 1.0
         return [
@@ -547,7 +578,13 @@ class UserEventStore:
                         fe.true_category AS feedback_category,
                         fe.confidence AS feedback_confidence,
                         fe.created_at AS feedback_created_at
-                    FROM user_search_events se
+                    FROM (
+                        SELECT *
+                        FROM user_search_events
+                        WHERE user_id = :user_id
+                        ORDER BY created_at DESC
+                        LIMIT :limit
+                    ) se
                     LEFT JOIN user_feedback_events fe
                         ON fe.id = (
                             SELECT f.id
@@ -557,9 +594,7 @@ class UserEventStore:
                             ORDER BY f.created_at DESC
                             LIMIT 1
                         )
-                    WHERE se.user_id = :user_id
                     ORDER BY se.created_at DESC
-                    LIMIT :limit
                     """
                 ),
                 {"user_id": user_id, "limit": safe_limit},

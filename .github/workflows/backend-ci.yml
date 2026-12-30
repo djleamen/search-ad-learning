@@ -19,5 +19,5 @@ jobs:
           python-version: "3.11"
       # The model-service tests stub sentence-transformers, so CI needs the
       # scikit-learn stack but not torch. Versions mirror backend/requirements.txt.
-      - run: pip install pytest scikit-learn==1.6.1 numpy==2.0.2 joblib==1.4.2
+      - run: pip install pytest scikit-learn==1.6.1 numpy==2.0.2 joblib==1.4.2 fastapi==0.115.8 SQLAlchemy==2.0.38 PyJWT==2.15.0 httpx
       - run: pytest backend/tests -q

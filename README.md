@@ -5,6 +5,8 @@
 Interactive search UI that evolves into a word cloud and audience-segment view,
 backed by a Python machine-learning taxonomy service.
 
+![Search bar, word cloud, audience segments and query history after five searches](docs/app.png)
+
 This project demonstrates:
 - Online learning with user feedback loops
 - Per-user state isolation with shared global knowledge
@@ -48,7 +50,11 @@ Responsibilities:
 - Conversion click simulation
 - Local fallback learning
 
-The frontend dynamically resolves backend URLs and gracefully degrades if the API is offline.
+The frontend finds its backend from the `backend-url` meta tag, or `http://127.0.0.1:8001`
+on a local page. On local pages only, `?backendUrl=...` overrides it and is remembered.
+
+If the backend fails, searches and feedback are learned in the page instead, and the
+backend is tried again after 10 seconds. What the page learns this way is lost on reload.
 
 ## Backend (FastAPI)
 Located in `backend/`:
@@ -100,7 +106,7 @@ This separation simulates multi-tenant ad-learning systems.
 The backend classifier uses:
 - Sentence embeddings from `all-MiniLM-L6-v2` (sentence-transformers, 384 dimensions)
 - A scikit-learn `MLPClassifier` (hidden layers 192 → 64, ReLU, Adam) on top of those embeddings
-- Incremental `partial_fit` updates from feedback and conversion signals
+- Incremental `partial_fit` updates from feedback and confident predictions
 - Confidence weighting for corrections
 - Per-category prototype vectors (mean seed embedding) that turn a user's
   running embedding into segment affinities
@@ -109,7 +115,10 @@ Learning sources:
 - Initial taxonomy seed corpus
 - Query embeddings
 - Explicit user feedback
-- Conversion click events
+- Conversion click events, which re-rank the categories rather than train the classifier
+
+Segment scores halve about every 9 days (`SEGMENT_DECAY_LAMBDA`, 0.08 per day), so old
+interests fade.
 
 This allows the model to evolve without full retraining cycles.
 
@@ -136,8 +145,10 @@ model file lives on the container's local disk, so a new revision retrains from
 the seed corpus. Entra ID / B2C tokens (RS256, validated against JWKS) are not
 supported yet.
 
-Local development uses `X-User-Id` header fallback. In production, issue JWTs
-and avoid the `X-User-Id` fallback.
+The frontend has no sign-in and identifies itself with an `X-User-Id` header, which any
+client can set to any value. For anything beyond a demo, issue JWTs and set
+`REQUIRE_AUTH_TOKEN=1` on the backend, which then rejects the header. The bundled frontend
+cannot send tokens yet, so with that setting its searches stay in the page.
 
 ## Backend container build (local)
 
@@ -168,13 +179,13 @@ Future improvements:
 # Testing & Evaluation Roadmap
 
 Current tests (`backend/tests/`) cover the model service (with the embedding
-model stubbed) and the taxonomy data.
+model stubbed), the taxonomy data, segment decay, history and user identity.
 
 Planned improvements:
 
 ## Software Testing
 - API integration tests
-- Persistence layer tests
+- Persistence layer tests on PostgreSQL
 - Failure case tests (invalid input, offline backend)
 
 ## Model Evaluation
@@ -193,7 +204,7 @@ Planned improvements:
 # Security Considerations
 
 - JWT verification support
-- Per-user isolation
+- Per-user isolation (enforced only with `REQUIRE_AUTH_TOKEN=1`)
 - No secrets in frontend
 - Secrets passed as Container App secrets, not baked into the image
 - Clear separation between local fallback and production mode
