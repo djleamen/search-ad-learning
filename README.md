@@ -260,4 +260,4 @@ It is intentionally designed as a clean, non-technical entry point into applied 
 
 # License
 
-MIT
+[MIT](LICENSE)
